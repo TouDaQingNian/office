@@ -10,13 +10,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from dataclasses import dataclass
-from typing import Any, Iterator, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
 GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 class GraphError(RuntimeError):
@@ -108,16 +110,54 @@ def parse_response(status: int, raw_body: bytes | str) -> GraphResponse:
     return GraphResponse(status=status, data=data, next_link=next_link)
 
 
-def send(request: Request, *, timeout: float = 30.0) -> GraphResponse:
-    """Send one request using the standard library and parse its response."""
+def _retry_delay(error: HTTPError, attempt: int, backoff_factor: float) -> float:
+    """Return Retry-After seconds when supplied, otherwise exponential backoff."""
 
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            return parse_response(response.status, response.read())
-    except HTTPError as exc:
-        return parse_response(exc.code, exc.read())
-    except URLError as exc:
-        raise GraphError(f"could not reach Microsoft Graph: {exc.reason}") from exc
+    retry_after = error.headers.get("Retry-After") if error.headers else None
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            pass
+    return backoff_factor * (2**attempt)
+
+
+def send(
+    request: Request,
+    *,
+    timeout: float = 30.0,
+    max_retries: int = 0,
+    backoff_factor: float = 0.5,
+    sleep: Callable[[float], None] | None = None,
+) -> GraphResponse:
+    """Send a request with optional retries for transient failures.
+
+    Retries are limited to HTTP 429 and common 5xx responses, plus temporary
+    URL errors. ``Retry-After`` takes precedence over exponential backoff.
+    ``max_retries`` counts retries after the initial request, not total calls.
+    """
+
+    if max_retries < 0:
+        raise ValueError("max_retries must not be negative")
+    if backoff_factor < 0:
+        raise ValueError("backoff_factor must not be negative")
+    sleep_fn = sleep or time.sleep
+
+    for attempt in range(max_retries + 1):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return parse_response(response.status, response.read())
+        except HTTPError as exc:
+            body = exc.read()
+            if exc.code not in RETRYABLE_STATUS_CODES or attempt == max_retries:
+                return parse_response(exc.code, body)
+            sleep_fn(_retry_delay(exc, attempt, backoff_factor))
+        except URLError as exc:
+            if attempt == max_retries:
+                raise GraphError(f"could not reach Microsoft Graph: {exc.reason}") from exc
+            sleep_fn(backoff_factor * (2**attempt))
+
+    raise AssertionError("retry loop completed without returning or raising")
 
 
 def paginate(
@@ -127,6 +167,9 @@ def paginate(
     query: Mapping[str, str] | None = None,
     timeout: float = 30.0,
     max_pages: int | None = None,
+    max_retries: int = 0,
+    backoff_factor: float = 0.5,
+    sleep: Callable[[float], None] | None = None,
 ) -> Iterator[GraphResponse]:
     """Yield every page from a Graph collection response.
 
@@ -145,7 +188,13 @@ def paginate(
         if request.full_url in visited:
             raise GraphError(f"Microsoft Graph returned a repeated nextLink: {request.full_url}")
         visited.add(request.full_url)
-        response = send(request, timeout=timeout)
+        response = send(
+            request,
+            timeout=timeout,
+            max_retries=max_retries,
+            backoff_factor=backoff_factor,
+            sleep=sleep,
+        )
         page_count += 1
         yield response
 

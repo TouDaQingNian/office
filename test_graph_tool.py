@@ -1,5 +1,7 @@
 import json
 import unittest
+from io import BytesIO
+from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
 from graph_tool import GraphAPIError, GraphError, GraphResponse, build_request, paginate, parse_response, send
@@ -62,6 +64,71 @@ class GraphToolTests(unittest.TestCase):
 
         urlopen_mock.assert_called_once()
         self.assertEqual(response.data, {"id": "user-1"})
+
+    @patch("graph_tool.urlopen")
+    def test_send_retries_rate_limit_using_retry_after(self, urlopen_mock):
+        urlopen_mock.side_effect = [
+            HTTPError(
+                "https://graph.microsoft.com/v1.0/me",
+                429,
+                "Too Many Requests",
+                {"Retry-After": "3"},
+                BytesIO(b'{"error":{"code":"TooManyRequests","message":"slow down"}}'),
+            ),
+            FakeResponse(200, b'{"id":"user-1"}'),
+        ]
+        sleeps = []
+
+        response = send(
+            build_request("/me", "local-test-token"),
+            max_retries=1,
+            backoff_factor=0.1,
+            sleep=sleeps.append,
+        )
+
+        self.assertEqual(response.data, {"id": "user-1"})
+        self.assertEqual(sleeps, [3.0])
+        self.assertEqual(urlopen_mock.call_count, 2)
+
+    @patch("graph_tool.urlopen")
+    def test_send_uses_exponential_backoff_for_transient_server_error(self, urlopen_mock):
+        error_body = b'{"error":{"code":"ServiceUnavailable","message":"try again"}}'
+        urlopen_mock.side_effect = [
+            HTTPError("https://graph.microsoft.com/v1.0/me", 503, "Unavailable", {}, BytesIO(error_body)),
+            HTTPError("https://graph.microsoft.com/v1.0/me", 503, "Unavailable", {}, BytesIO(error_body)),
+            FakeResponse(200, b'{"id":"user-1"}'),
+        ]
+        sleeps = []
+
+        response = send(
+            build_request("/me", "local-test-token"),
+            max_retries=2,
+            backoff_factor=0.25,
+            sleep=sleeps.append,
+        )
+
+        self.assertEqual(response.data, {"id": "user-1"})
+        self.assertEqual(sleeps, [0.25, 0.5])
+
+    @patch("graph_tool.urlopen")
+    def test_send_retries_temporary_url_error(self, urlopen_mock):
+        urlopen_mock.side_effect = [
+            URLError("temporary DNS failure"),
+            FakeResponse(200, b'{"id":"user-1"}'),
+        ]
+        sleeps = []
+
+        response = send(build_request("/me", "local-test-token"), max_retries=1, sleep=sleeps.append)
+
+        self.assertEqual(response.data, {"id": "user-1"})
+        self.assertEqual(sleeps, [0.5])
+
+    def test_send_rejects_invalid_retry_options(self):
+        request = build_request("/me", "local-test-token")
+        with self.assertRaises(ValueError):
+            send(request, max_retries=-1)
+        with self.assertRaises(ValueError):
+            send(request, backoff_factor=-0.1)
 
     def test_parse_response_rejects_invalid_json(self):
         with self.assertRaises(GraphError):

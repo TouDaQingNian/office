@@ -47,6 +47,26 @@ print(response.data)
 print(response.next_link)  # the next page, if one exists
 ```
 
+Transient failures can be retried with exponential backoff. HTTP 429 and
+common 5xx responses honor the server's numeric `Retry-After` header when it
+is present; temporary URL errors also use the backoff policy:
+
+```python
+from graph_tool import build_request, send
+
+response = send(
+    build_request("/me", token),
+    max_retries=3,
+    backoff_factor=0.5,
+)
+```
+
+`max_retries` is the number of attempts after the initial request. The
+default is zero, so existing callers do not retry unexpectedly. Production
+applications should choose limits appropriate for their workload and avoid
+retrying non-idempotent operations unless they have an explicit idempotency
+strategy.
+
 To follow all pages from a collection, use `paginate`. It follows the opaque
 `@odata.nextLink` returned by Graph and can enforce a page limit:
 
@@ -61,5 +81,5 @@ for page in paginate("/users", token, query={"$top": "10"}, max_pages=20):
 Pagination stops when Graph omits `@odata.nextLink`, or when `max_pages` is
 reached. A repeated next link raises an error instead of looping forever.
 
-For production use, add application-specific retry, logging redaction,
-pagination policy, and token acquisition rather than hard-coding credentials.
+For production use, add application-specific logging redaction, pagination
+policy, and token acquisition rather than hard-coding credentials.
