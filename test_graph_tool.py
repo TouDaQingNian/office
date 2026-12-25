@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from graph_tool import GraphAPIError, GraphError, build_request, parse_response, send
+from graph_tool import GraphAPIError, GraphError, GraphResponse, build_request, paginate, parse_response, send
 
 
 class FakeResponse:
@@ -66,6 +66,46 @@ class GraphToolTests(unittest.TestCase):
     def test_parse_response_rejects_invalid_json(self):
         with self.assertRaises(GraphError):
             parse_response(200, "not-json")
+
+    @patch("graph_tool.send")
+    def test_paginate_follows_next_links(self, send_mock):
+        send_mock.side_effect = [
+            GraphResponse(200, {"value": [{"id": "1"}]}, "https://graph.microsoft.com/v1.0/users?$skip=1"),
+            GraphResponse(200, {"value": [{"id": "2"}]}),
+        ]
+
+        pages = list(paginate("/users", "local-token"))
+
+        self.assertEqual([page.data["value"][0]["id"] for page in pages], ["1", "2"])
+        self.assertEqual(send_mock.call_count, 2)
+        first_request = send_mock.call_args_list[0].args[0]
+        second_request = send_mock.call_args_list[1].args[0]
+        self.assertEqual(first_request.full_url, "https://graph.microsoft.com/v1.0/users")
+        self.assertEqual(second_request.full_url, "https://graph.microsoft.com/v1.0/users?$skip=1")
+
+    @patch("graph_tool.send")
+    def test_paginate_honors_max_pages(self, send_mock):
+        send_mock.return_value = GraphResponse(
+            200, {"value": []}, "https://graph.microsoft.com/v1.0/users?$skip=next"
+        )
+
+        pages = list(paginate("/users", "local-token", max_pages=1))
+
+        self.assertEqual(len(pages), 1)
+        send_mock.assert_called_once()
+
+    @patch("graph_tool.send")
+    def test_paginate_detects_repeated_next_link(self, send_mock):
+        repeated = "https://graph.microsoft.com/v1.0/users"
+        send_mock.return_value = GraphResponse(200, {"value": []}, repeated)
+
+        with self.assertRaises(GraphError) as caught:
+            list(paginate("/users", "local-token"))
+        self.assertIn("repeated nextLink", str(caught.exception))
+
+    def test_paginate_rejects_invalid_max_pages(self):
+        with self.assertRaises(ValueError):
+            list(paginate("/users", "local-token", max_pages=0))
 
 
 if __name__ == "__main__":

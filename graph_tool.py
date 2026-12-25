@@ -11,7 +11,7 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Iterator, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -118,6 +118,42 @@ def send(request: Request, *, timeout: float = 30.0) -> GraphResponse:
         return parse_response(exc.code, exc.read())
     except URLError as exc:
         raise GraphError(f"could not reach Microsoft Graph: {exc.reason}") from exc
+
+
+def paginate(
+    path: str,
+    access_token: str,
+    *,
+    query: Mapping[str, str] | None = None,
+    timeout: float = 30.0,
+    max_pages: int | None = None,
+) -> Iterator[GraphResponse]:
+    """Yield every page from a Graph collection response.
+
+    Graph returns the next page in ``@odata.nextLink``. The URL is treated as
+    opaque and followed exactly as returned by Graph. ``max_pages`` is an
+    optional safety limit; repeated next links always raise ``GraphError``.
+    """
+
+    if max_pages is not None and max_pages < 1:
+        raise ValueError("max_pages must be at least 1")
+
+    request = build_request(path, access_token, query=query)
+    visited: set[str] = set()
+    page_count = 0
+    while True:
+        if request.full_url in visited:
+            raise GraphError(f"Microsoft Graph returned a repeated nextLink: {request.full_url}")
+        visited.add(request.full_url)
+        response = send(request, timeout=timeout)
+        page_count += 1
+        yield response
+
+        if not response.next_link:
+            return
+        if max_pages is not None and page_count >= max_pages:
+            return
+        request = build_request(response.next_link, access_token)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
