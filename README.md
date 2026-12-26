@@ -22,9 +22,9 @@ python3 -m unittest -v
 ```
 
 The tests use local fake responses and verify request headers, JSON bodies,
-pagination traversal, pagination safety limits, Graph error payloads, and
-invalid JSON handling. A passing test run is not evidence that a real tenant
-or token works.
+response request IDs, pagination traversal, pagination safety limits, Graph
+error payloads, and invalid JSON handling. A passing test run is not evidence
+that a real tenant or token works.
 
 ## Make a real Graph request
 
@@ -45,7 +45,14 @@ request = build_request("/users", token, query={"$top": "10"})
 response = send(request)
 print(response.data)
 print(response.next_link)  # the next page, if one exists
+print(response.request_id)  # useful when contacting an administrator
 ```
+
+`GraphResponse.headers` retains the response headers, and `request_id` and
+`client_request_id` provide case-insensitive access to Graph's diagnostic
+identifiers. `GraphAPIError` also retains headers and exposes `request_id`, so
+failed calls can be correlated with Microsoft support or server-side logs
+without logging the access token.
 
 Transient failures can be retried with exponential backoff. HTTP 429 and
 common 5xx responses honor the server's numeric `Retry-After` header when it

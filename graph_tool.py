@@ -11,7 +11,7 @@ import argparse
 import json
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -28,10 +28,24 @@ class GraphError(RuntimeError):
 class GraphAPIError(GraphError):
     """An HTTP or Graph JSON error response."""
 
-    def __init__(self, status: int, message: str, code: str | None = None):
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        code: str | None = None,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ):
         self.status = status
         self.code = code
+        self.headers = dict(headers or {})
         super().__init__(f"Microsoft Graph returned HTTP {status}: {message}")
+
+    @property
+    def request_id(self) -> str | None:
+        """Return Graph's request-id header, case-insensitively, when present."""
+
+        return _header_value(self.headers, "request-id")
 
 
 @dataclass(frozen=True)
@@ -41,10 +55,31 @@ class GraphResponse:
     status: int
     data: Any
     next_link: str | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def request_id(self) -> str | None:
+        """Return Graph's request-id header, case-insensitively, when present."""
+
+        return _header_value(self.headers, "request-id")
+
+    @property
+    def client_request_id(self) -> str | None:
+        """Return the echoed client-request-id, when Graph provides it."""
+
+        return _header_value(self.headers, "client-request-id")
+
+
+def _header_value(headers: Mapping[str, str], name: str) -> str | None:
+    for key, value in headers.items():
+        if key.lower() == name.lower():
+            return value
+    return None
 
 
 class ResponseLike(Protocol):
     status: int
+    headers: Mapping[str, str]
 
     def read(self) -> bytes: ...
 
@@ -91,9 +126,14 @@ def build_request(
     return Request(url, data=payload, headers=headers, method=method.upper())
 
 
-def parse_response(status: int, raw_body: bytes | str) -> GraphResponse:
+def parse_response(
+    status: int,
+    raw_body: bytes | str,
+    headers: Mapping[str, str] | None = None,
+) -> GraphResponse:
     """Parse a Graph JSON response and raise a useful error for Graph errors."""
 
+    response_headers = dict(headers or {})
     text = raw_body.decode("utf-8") if isinstance(raw_body, bytes) else raw_body
     try:
         data = json.loads(text) if text else None
@@ -104,10 +144,10 @@ def parse_response(status: int, raw_body: bytes | str) -> GraphResponse:
         error = data.get("error", {}) if isinstance(data, dict) else {}
         message = error.get("message", "unknown error")
         code = error.get("code")
-        raise GraphAPIError(status, message, code)
+        raise GraphAPIError(status, message, code, headers=response_headers)
 
     next_link = data.get("@odata.nextLink") if isinstance(data, dict) else None
-    return GraphResponse(status=status, data=data, next_link=next_link)
+    return GraphResponse(status=status, data=data, next_link=next_link, headers=response_headers)
 
 
 def _retry_delay(error: HTTPError, attempt: int, backoff_factor: float) -> float:
@@ -146,11 +186,15 @@ def send(
     for attempt in range(max_retries + 1):
         try:
             with urlopen(request, timeout=timeout) as response:
-                return parse_response(response.status, response.read())
+                return parse_response(
+                    response.status,
+                    response.read(),
+                    getattr(response, "headers", None),
+                )
         except HTTPError as exc:
             body = exc.read()
             if exc.code not in RETRYABLE_STATUS_CODES or attempt == max_retries:
-                return parse_response(exc.code, body)
+                return parse_response(exc.code, body, exc.headers)
             sleep_fn(_retry_delay(exc, attempt, backoff_factor))
         except URLError as exc:
             if attempt == max_retries:

@@ -8,9 +8,10 @@ from graph_tool import GraphAPIError, GraphError, GraphResponse, build_request, 
 
 
 class FakeResponse:
-    def __init__(self, status, body):
+    def __init__(self, status, body, headers=None):
         self.status = status
         self._body = body
+        self.headers = headers or {}
 
     def read(self):
         return self._body
@@ -45,25 +46,35 @@ class GraphToolTests(unittest.TestCase):
         response = parse_response(
             200,
             json.dumps({"value": [{"id": "1"}], "@odata.nextLink": "https://next.example"}),
+            {"request-id": "req-123", "client-request-id": "client-456"},
         )
         self.assertEqual(response.data["value"][0]["id"], "1")
         self.assertEqual(response.next_link, "https://next.example")
+        self.assertEqual(response.request_id, "req-123")
+        self.assertEqual(response.client_request_id, "client-456")
+        self.assertEqual(response.headers["request-id"], "req-123")
 
     def test_parse_response_exposes_graph_error_code(self):
         with self.assertRaises(GraphAPIError) as caught:
-            parse_response(403, '{"error":{"code":"Forbidden","message":"No access"}}')
+            parse_response(
+                403,
+                '{"error":{"code":"Forbidden","message":"No access"}}',
+                {"Request-Id": "req-denied"},
+            )
         self.assertEqual(caught.exception.status, 403)
         self.assertEqual(caught.exception.code, "Forbidden")
+        self.assertEqual(caught.exception.request_id, "req-denied")
         self.assertIn("No access", str(caught.exception))
 
     def test_send_uses_local_fake_transport(self):
         request = build_request("/me", "local-test-token")
-        fake = FakeResponse(200, b'{"id":"user-1"}')
+        fake = FakeResponse(200, b'{"id":"user-1"}', {"request-id": "req-789"})
         with patch("graph_tool.urlopen", return_value=fake) as urlopen_mock:
             response = send(request)
 
         urlopen_mock.assert_called_once()
         self.assertEqual(response.data, {"id": "user-1"})
+        self.assertEqual(response.request_id, "req-789")
 
     @patch("graph_tool.urlopen")
     def test_send_retries_rate_limit_using_retry_after(self, urlopen_mock):
