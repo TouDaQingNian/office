@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -71,11 +72,46 @@ class GraphResponse:
         return _header_value(self.headers, "client-request-id")
 
 
+@dataclass(frozen=True)
+class RequestSummary:
+    """Structured, token-safe information about one completed Graph request."""
+
+    method: str
+    url: str
+    status: int | None
+    attempts: int
+    elapsed_ms: int
+    response_bytes: int
+    error: str | None = None
+    request_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-ready fields for a logger or telemetry sink."""
+
+        return {
+            "method": self.method,
+            "url": self.url,
+            "status": self.status,
+            "attempts": self.attempts,
+            "elapsed_ms": self.elapsed_ms,
+            "response_bytes": self.response_bytes,
+            "error": self.error,
+            "request_id": self.request_id,
+        }
+
+
 def _header_value(headers: Mapping[str, str], name: str) -> str | None:
     for key, value in headers.items():
         if key.lower() == name.lower():
             return value
     return None
+
+
+def _safe_request_url(request: Request) -> str:
+    """Return a URL without query parameters or fragments for telemetry."""
+
+    parts = urlsplit(request.full_url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
 
 
 class ResponseLike(Protocol):
@@ -170,6 +206,7 @@ def send(
     max_retries: int = 0,
     backoff_factor: float = 0.5,
     sleep: Callable[[float], None] | None = None,
+    on_summary: Callable[[RequestSummary], None] | None = None,
 ) -> GraphResponse:
     """Send a request with optional retries for transient failures.
 
@@ -183,23 +220,81 @@ def send(
     if backoff_factor < 0:
         raise ValueError("backoff_factor must not be negative")
     sleep_fn = sleep or time.sleep
+    started = time.monotonic()
+    attempts = 0
+    safe_url = _safe_request_url(request)
+
+    def emit_summary(
+        *,
+        status: int | None,
+        response_bytes: int,
+        error: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        if on_summary is not None:
+            on_summary(
+                RequestSummary(
+                    method=request.get_method(),
+                    url=safe_url,
+                    status=status,
+                    attempts=attempts,
+                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                    response_bytes=response_bytes,
+                    error=error,
+                    request_id=request_id,
+                )
+            )
 
     for attempt in range(max_retries + 1):
+        attempts += 1
         try:
             with urlopen(request, timeout=timeout) as response:
-                return parse_response(
-                    response.status,
-                    response.read(),
-                    getattr(response, "headers", None),
+                raw_body = response.read()
+                try:
+                    parsed = parse_response(
+                        response.status,
+                        raw_body,
+                        getattr(response, "headers", None),
+                    )
+                except GraphError as exc:
+                    emit_summary(
+                        status=response.status,
+                        response_bytes=len(raw_body),
+                        error=str(exc),
+                        request_id=getattr(exc, "request_id", None),
+                    )
+                    raise
+                emit_summary(
+                    status=parsed.status,
+                    response_bytes=len(raw_body),
+                    request_id=parsed.request_id,
                 )
+                return parsed
         except HTTPError as exc:
             body = exc.read()
             if exc.code not in RETRYABLE_STATUS_CODES or attempt == max_retries:
-                return parse_response(exc.code, body, exc.headers)
+                try:
+                    parsed = parse_response(exc.code, body, exc.headers)
+                except GraphError as graph_error:
+                    emit_summary(
+                        status=exc.code,
+                        response_bytes=len(body),
+                        error=str(graph_error),
+                        request_id=getattr(graph_error, "request_id", None),
+                    )
+                    raise
+                emit_summary(
+                    status=parsed.status,
+                    response_bytes=len(body),
+                    request_id=parsed.request_id,
+                )
+                return parsed
             sleep_fn(_retry_delay(exc, attempt, backoff_factor))
         except URLError as exc:
             if attempt == max_retries:
-                raise GraphError(f"could not reach Microsoft Graph: {exc.reason}") from exc
+                graph_error = GraphError(f"could not reach Microsoft Graph: {exc.reason}")
+                emit_summary(status=None, response_bytes=0, error=str(graph_error))
+                raise graph_error from exc
             sleep_fn(backoff_factor * (2**attempt))
 
     raise AssertionError("retry loop completed without returning or raising")
@@ -305,18 +400,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="write compact JSON suitable for scripts instead of indented JSON",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="write a token-safe JSON request summary to stderr",
+    )
     args = parser.parse_args(argv)
     token = args.token
     if args.token_env:
         token = os.environ.get(args.token_env)
         if not token:
             parser.error(f"environment variable {args.token_env!r} is not set")
+    send_options = {
+        "timeout": args.timeout,
+        "max_retries": args.max_retries,
+        "backoff_factor": args.backoff_factor,
+    }
+    if args.summary:
+        def write_summary(summary: RequestSummary) -> None:
+            print(
+                json.dumps(
+                    {"event": "graph_request", **summary.to_dict()},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                file=sys.stderr,
+            )
+
+        send_options["on_summary"] = write_summary
     try:
         response = send(
             build_request(args.path, token, method=args.method),
-            timeout=args.timeout,
-            max_retries=args.max_retries,
-            backoff_factor=args.backoff_factor,
+            **send_options,
         )
     except GraphError as exc:
         print(str(exc), file=sys.stderr)

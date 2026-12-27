@@ -11,6 +11,7 @@ from graph_tool import (
     GraphAPIError,
     GraphError,
     GraphResponse,
+    RequestSummary,
     build_request,
     main,
     paginate,
@@ -87,6 +88,46 @@ class GraphToolTests(unittest.TestCase):
         urlopen_mock.assert_called_once()
         self.assertEqual(response.data, {"id": "user-1"})
         self.assertEqual(response.request_id, "req-789")
+
+    @patch("graph_tool.urlopen")
+    def test_send_emits_token_safe_success_summary(self, urlopen_mock):
+        urlopen_mock.return_value = FakeResponse(200, b'{"id":"user-1"}')
+        summaries = []
+
+        send(
+            build_request("/me", "secret-token", query={"$filter": "displayName eq 'Ada'"}),
+            on_summary=summaries.append,
+        )
+
+        self.assertEqual(len(summaries), 1)
+        summary = summaries[0]
+        self.assertEqual(summary.method, "GET")
+        self.assertEqual(summary.url, "https://graph.microsoft.com/v1.0/me")
+        self.assertEqual(summary.status, 200)
+        self.assertEqual(summary.attempts, 1)
+        self.assertEqual(summary.response_bytes, len(b'{"id":"user-1"}'))
+        self.assertIsNone(summary.error)
+        self.assertNotIn("secret-token", str(summary.to_dict()))
+        self.assertNotIn("$filter", str(summary.to_dict()))
+
+    @patch("graph_tool.urlopen")
+    def test_send_emits_error_summary_after_http_failure(self, urlopen_mock):
+        urlopen_mock.side_effect = HTTPError(
+            "https://graph.microsoft.com/v1.0/me",
+            403,
+            "Forbidden",
+            {"request-id": "req-denied"},
+            BytesIO(b'{"error":{"code":"AccessDenied","message":"No access"}}'),
+        )
+        summaries = []
+
+        with self.assertRaises(GraphAPIError):
+            send(build_request("/me", "local-token"), on_summary=summaries.append)
+
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0].status, 403)
+        self.assertEqual(summaries[0].request_id, "req-denied")
+        self.assertIn("No access", summaries[0].error)
 
     @patch("graph_tool.urlopen")
     def test_send_retries_rate_limit_using_retry_after(self, urlopen_mock):
@@ -247,6 +288,41 @@ class GraphToolTests(unittest.TestCase):
         self.assertEqual(exit_code, 1)
         self.assertIn("local transport failure", error_output.getvalue())
         self.assertNotIn("secret-token", error_output.getvalue())
+
+    @patch("graph_tool.send")
+    def test_cli_summary_is_structured_and_written_to_stderr(self, send_mock):
+        send_mock.return_value = GraphResponse(200, {"ok": True})
+        error_output = StringIO()
+
+        with redirect_stderr(error_output):
+            exit_code = main(["/me", "--token", "local-token", "--summary"])
+            callback = send_mock.call_args.kwargs["on_summary"]
+            callback(
+                RequestSummary(
+                    method="GET",
+                    url="https://graph.microsoft.com/v1.0/me",
+                    status=200,
+                    attempts=1,
+                    elapsed_ms=4,
+                    response_bytes=11,
+                )
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            json.loads(error_output.getvalue()),
+            {
+                "event": "graph_request",
+                "method": "GET",
+                "url": "https://graph.microsoft.com/v1.0/me",
+                "status": 200,
+                "attempts": 1,
+                "elapsed_ms": 4,
+                "response_bytes": 11,
+                "error": None,
+                "request_id": None,
+            },
+        )
 
 
 if __name__ == "__main__":

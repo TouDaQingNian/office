@@ -51,7 +51,18 @@ python3 graph_tool.py /me \
 `--compact` emits one-line JSON. `--timeout` is the per-request timeout in
 seconds; it must be greater than zero. `--max-retries` and `--backoff-factor`
 control the existing transient-error retry policy. The CLI returns exit code
-1 for a Graph or transport error and never prints the access token.
+1 for a Graph or transport error and never prints the access token. Add
+`--summary` to write a single structured JSON event to stderr, which keeps
+the response on stdout usable as a pipeline input:
+
+```bash
+python3 graph_tool.py /me --token-env GRAPH_ACCESS_TOKEN --compact --summary
+```
+
+The summary includes the method, URL path without query parameters, status,
+attempt count, elapsed milliseconds, response size, and error/request ID when
+available. It intentionally excludes the Authorization header and query
+string.
 
 The Python API can also be imported by another application:
 
@@ -90,6 +101,17 @@ default is zero, so existing callers do not retry unexpectedly. Production
 applications should choose limits appropriate for their workload and avoid
 retrying non-idempotent operations unless they have an explicit idempotency
 strategy.
+
+Library callers can receive the same structured result through the
+`on_summary` callback:
+
+```python
+from graph_tool import build_request, send
+
+send(build_request("/me", token), on_summary=lambda summary: logger.info(
+    "graph_request", extra=summary.to_dict()
+))
+```
 
 To follow all pages from a collection, use `paginate`. It follows the opaque
 `@odata.nextLink` returned by Graph and can enforce a page limit:
