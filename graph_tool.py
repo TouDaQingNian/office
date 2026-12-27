@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -249,18 +250,81 @@ def paginate(
         request = build_request(response.next_link, access_token)
 
 
+def _positive_float(value: str) -> float:
+    parsed = float(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return parsed
+
+
+def _nonnegative_float(value: str) -> float:
+    parsed = float(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return parsed
+
+
+def _nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return parsed
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Make one Microsoft Graph request")
     parser.add_argument("path", help="Graph path, for example /me or /users")
-    parser.add_argument("--token", required=True, help="OAuth 2.0 access token")
+    token_group = parser.add_mutually_exclusive_group(required=True)
+    token_group.add_argument("--token", help="OAuth 2.0 access token")
+    token_group.add_argument(
+        "--token-env",
+        metavar="NAME",
+        help="read the OAuth 2.0 access token from environment variable NAME",
+    )
     parser.add_argument("--method", default="GET", help="HTTP method (default: GET)")
+    parser.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=30.0,
+        help="request timeout in seconds (default: 30)",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=_nonnegative_int,
+        default=0,
+        help="retries after the initial request (default: 0)",
+    )
+    parser.add_argument(
+        "--backoff-factor",
+        type=_nonnegative_float,
+        default=0.5,
+        help="base seconds for exponential retry backoff (default: 0.5)",
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="write compact JSON suitable for scripts instead of indented JSON",
+    )
     args = parser.parse_args(argv)
+    token = args.token
+    if args.token_env:
+        token = os.environ.get(args.token_env)
+        if not token:
+            parser.error(f"environment variable {args.token_env!r} is not set")
     try:
-        response = send(build_request(args.path, args.token, method=args.method))
+        response = send(
+            build_request(args.path, token, method=args.method),
+            timeout=args.timeout,
+            max_retries=args.max_retries,
+            backoff_factor=args.backoff_factor,
+        )
     except GraphError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    print(json.dumps(response.data, indent=2, ensure_ascii=False))
+    if args.compact:
+        print(json.dumps(response.data, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(response.data, indent=2, ensure_ascii=False))
     return 0
 
 

@@ -36,6 +36,23 @@ The default API base is `https://graph.microsoft.com/v1.0`. The token is sent
 as a Bearer token. The CLI prints the parsed JSON response and returns a
 non-zero exit status for HTTP, JSON, or network errors.
 
+For automation, the token can be read from a named environment variable and
+the network policy can be configured without changing code:
+
+```bash
+python3 graph_tool.py /me \
+  --token-env GRAPH_ACCESS_TOKEN \
+  --timeout 10 \
+  --max-retries 2 \
+  --backoff-factor 0.5 \
+  --compact
+```
+
+`--compact` emits one-line JSON. `--timeout` is the per-request timeout in
+seconds; it must be greater than zero. `--max-retries` and `--backoff-factor`
+control the existing transient-error retry policy. The CLI returns exit code
+1 for a Graph or transport error and never prints the access token.
+
 The Python API can also be imported by another application:
 
 ```python

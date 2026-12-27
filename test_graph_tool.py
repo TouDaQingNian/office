@@ -1,10 +1,22 @@
 import json
+import os
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO
+from io import StringIO
 from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
-from graph_tool import GraphAPIError, GraphError, GraphResponse, build_request, paginate, parse_response, send
+from graph_tool import (
+    GraphAPIError,
+    GraphError,
+    GraphResponse,
+    build_request,
+    main,
+    paginate,
+    parse_response,
+    send,
+)
 
 
 class FakeResponse:
@@ -184,6 +196,57 @@ class GraphToolTests(unittest.TestCase):
     def test_paginate_rejects_invalid_max_pages(self):
         with self.assertRaises(ValueError):
             list(paginate("/users", "local-token", max_pages=0))
+
+    @patch("graph_tool.send")
+    def test_cli_passes_timeout_retry_options_and_compacts_json(self, send_mock):
+        send_mock.return_value = GraphResponse(200, {"id": "user-1"})
+        output = StringIO()
+
+        with redirect_stdout(output):
+            exit_code = main(
+                [
+                    "/me",
+                    "--token",
+                    "local-token",
+                    "--timeout",
+                    "4.5",
+                    "--max-retries",
+                    "2",
+                    "--backoff-factor",
+                    "0.25",
+                    "--compact",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(output.getvalue(), '{"id":"user-1"}\n')
+        request = send_mock.call_args.args[0]
+        self.assertEqual(request.full_url, "https://graph.microsoft.com/v1.0/me")
+        self.assertEqual(send_mock.call_args.kwargs["timeout"], 4.5)
+        self.assertEqual(send_mock.call_args.kwargs["max_retries"], 2)
+        self.assertEqual(send_mock.call_args.kwargs["backoff_factor"], 0.25)
+
+    @patch("graph_tool.send")
+    def test_cli_reads_token_from_environment(self, send_mock):
+        send_mock.return_value = GraphResponse(200, {"ok": True})
+        output = StringIO()
+
+        with patch.dict(os.environ, {"LOCAL_GRAPH_TOKEN": "environment-token"}), redirect_stdout(output):
+            exit_code = main(["/me", "--token-env", "LOCAL_GRAPH_TOKEN"])
+
+        self.assertEqual(exit_code, 0)
+        request = send_mock.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer environment-token")
+
+    @patch("graph_tool.send", side_effect=GraphError("local transport failure"))
+    def test_cli_reports_graph_error_without_exposing_token(self, send_mock):
+        error_output = StringIO()
+        with redirect_stderr(error_output):
+            exit_code = main(["/me", "--token", "secret-token"])
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("local transport failure", error_output.getvalue())
+        self.assertNotIn("secret-token", error_output.getvalue())
 
 
 if __name__ == "__main__":
