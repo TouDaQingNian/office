@@ -132,16 +132,29 @@ def build_request(
     method: str = "GET",
     query: Mapping[str, str] | None = None,
     body: Mapping[str, Any] | Sequence[Any] | None = None,
+    raw_body: bytes | None = None,
+    content_type: str | None = None,
 ) -> Request:
     """Build an authenticated Graph request without sending it.
 
     ``path`` may be a relative Graph path such as ``/me`` or an absolute
     ``https://graph.microsoft.com/...`` URL (useful for ``@odata.nextLink``).
+    Use ``raw_body`` with an explicit ``content_type`` for binary endpoints
+    such as OneDrive ``/content`` uploads; use ``body`` for JSON requests.
     """
 
     if not access_token.strip():
         raise ValueError("access_token must not be empty")
+    if not path.strip():
+        raise ValueError("path must not be empty")
+    if body is not None and raw_body is not None:
+        raise ValueError("body and raw_body are mutually exclusive")
+    if content_type is not None and (not content_type.strip() or "\r" in content_type or "\n" in content_type):
+        raise ValueError("content_type must be a non-empty header-safe value")
     if path.startswith("http://") or path.startswith("https://"):
+        parts = urlsplit(path)
+        if parts.scheme != "https" or parts.hostname != "graph.microsoft.com":
+            raise ValueError("absolute path must use https://graph.microsoft.com")
         url = path
     else:
         url = f"{GRAPH_BASE_URL}/{path.lstrip('/')}"
@@ -159,7 +172,12 @@ def build_request(
     }
     if body is not None:
         payload = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+        headers["Content-Type"] = content_type or "application/json"
+    elif raw_body is not None:
+        payload = raw_body
+        headers["Content-Type"] = content_type or "application/octet-stream"
+    elif content_type is not None:
+        raise ValueError("content_type requires body or raw_body")
     return Request(url, data=payload, headers=headers, method=method.upper())
 
 

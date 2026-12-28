@@ -55,6 +55,34 @@ class GraphToolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_request("/me", " ")
 
+    def test_build_request_supports_binary_content_uploads(self):
+        request = build_request(
+            "/drives/drive-id/items/item-id/content",
+            "local-token",
+            method="put",
+            raw_body=b"office-file-bytes",
+            content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+
+        self.assertEqual(request.get_method(), "PUT")
+        self.assertEqual(request.data, b"office-file-bytes")
+        self.assertEqual(
+            request.headers.get("Content-type"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+
+    def test_build_request_rejects_invalid_body_and_url_combinations(self):
+        with self.assertRaises(ValueError):
+            build_request("", "local-token")
+        with self.assertRaises(ValueError):
+            build_request("https://example.invalid/me", "local-token")
+        with self.assertRaises(ValueError):
+            build_request("/me", "local-token", body={"x": 1}, raw_body=b"x")
+        with self.assertRaises(ValueError):
+            build_request("/me", "local-token", content_type="application/json\nX-Injected: yes")
+        with self.assertRaises(ValueError):
+            build_request("/me", "local-token", content_type="application/json")
+
     def test_parse_response_extracts_odata_next_link(self):
         response = parse_response(
             200,

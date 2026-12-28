@@ -76,6 +76,28 @@ print(response.next_link)  # the next page, if one exists
 print(response.request_id)  # useful when contacting an administrator
 ```
 
+JSON bodies default to `application/json`. For Graph endpoints that accept
+file bytes, such as a OneDrive item's `/content` endpoint, pass `raw_body` and
+an explicit MIME type; the helper does not JSON-encode binary data:
+
+```python
+from graph_tool import build_request, send
+
+request = build_request(
+    "/drives/drive-id/items/item-id/content",
+    token,
+    method="PUT",
+    raw_body=document_bytes,
+    content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+)
+response = send(request)
+```
+
+Request construction rejects empty paths, unsafe absolute URLs, simultaneous
+JSON and binary bodies, and header values containing newlines. Absolute URLs
+must remain on `https://graph.microsoft.com`; relative paths are resolved
+against the v1.0 endpoint.
+
 `GraphResponse.headers` retains the response headers, and `request_id` and
 `client_request_id` provide case-insensitive access to Graph's diagnostic
 identifiers. `GraphAPIError` also retains headers and exposes `request_id`, so
