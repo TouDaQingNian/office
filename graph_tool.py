@@ -143,6 +143,74 @@ class BatchResponse:
     body: Any = None
 
 
+@dataclass(frozen=True)
+class DeltaPage:
+    """One page from a Microsoft Graph delta query."""
+
+    items: tuple[Any, ...]
+    next_link: str | None = None
+    delta_link: str | None = None
+
+    @property
+    def complete(self) -> bool:
+        """Whether this page contains the checkpoint for the next sync."""
+
+        return self.delta_link is not None
+
+
+def build_delta_request(
+    path: str,
+    access_token: str,
+    *,
+    delta_token: str | None = None,
+    query: Mapping[str, str] | None = None,
+    delta_link: str | None = None,
+) -> Request:
+    """Build an initial or resumed request for a Graph delta query.
+
+    A delta link is opaque and therefore followed exactly. When only a token
+    is available, it is encoded as the ``$deltatoken`` query parameter.
+    """
+
+    if delta_link is not None:
+        if delta_token is not None or query:
+            raise ValueError("delta_link cannot be combined with delta_token or query")
+        return build_request(delta_link, access_token)
+    if delta_token is not None and not delta_token:
+        raise ValueError("delta_token must not be empty")
+    params = dict(query or {})
+    if delta_token is not None:
+        if "$deltatoken" in params:
+            raise ValueError("query already contains $deltatoken")
+        params["$deltatoken"] = delta_token
+    return build_request(path, access_token, query=params or None)
+
+
+def _parse_delta_data(data: Any) -> DeltaPage:
+    if not isinstance(data, dict) or not isinstance(data.get("value"), list):
+        raise GraphError("Microsoft Graph delta response must contain a value array")
+    next_link = data.get("@odata.nextLink")
+    delta_link = data.get("@odata.deltaLink")
+    if next_link is not None and not isinstance(next_link, str):
+        raise GraphError("Microsoft Graph delta nextLink must be a string")
+    if delta_link is not None and not isinstance(delta_link, str):
+        raise GraphError("Microsoft Graph delta deltaLink must be a string")
+    if next_link and delta_link:
+        raise GraphError("Microsoft Graph delta response cannot contain both nextLink and deltaLink")
+    return DeltaPage(tuple(data["value"]), next_link=next_link, delta_link=delta_link)
+
+
+def parse_delta_response(
+    status: int,
+    raw_body: bytes | str,
+    headers: Mapping[str, str] | None = None,
+) -> DeltaPage:
+    """Parse a delta response and expose its items and synchronization link."""
+
+    response = parse_response(status, raw_body, headers)
+    return _parse_delta_data(response.data)
+
+
 def _batch_payload(items: Sequence[BatchItem]) -> dict[str, list[dict[str, Any]]]:
     if not items:
         raise ValueError("a Graph batch must contain at least one request")
@@ -433,6 +501,48 @@ def send_batch(
         on_summary=on_summary,
     )
     return _parse_batch_data(response.data)
+
+
+def iter_delta(
+    path: str,
+    access_token: str,
+    *,
+    delta_token: str | None = None,
+    query: Mapping[str, str] | None = None,
+    max_pages: int | None = None,
+    timeout: float = 30.0,
+    max_retries: int = 0,
+    backoff_factor: float = 0.5,
+    sleep: Callable[[float], None] | None = None,
+    on_summary: Callable[[RequestSummary], None] | None = None,
+) -> Iterator[DeltaPage]:
+    """Yield delta pages until Graph returns the final synchronization link."""
+
+    if max_pages is not None and max_pages < 1:
+        raise ValueError("max_pages must be at least 1")
+    request = build_delta_request(path, access_token, delta_token=delta_token, query=query)
+    visited: set[str] = set()
+    page_count = 0
+    while True:
+        if request.full_url in visited:
+            raise GraphError(f"Microsoft Graph returned a repeated delta link: {request.full_url}")
+        visited.add(request.full_url)
+        response = send(
+            request,
+            timeout=timeout,
+            max_retries=max_retries,
+            backoff_factor=backoff_factor,
+            sleep=sleep,
+            on_summary=on_summary,
+        )
+        page = _parse_delta_data(response.data)
+        page_count += 1
+        yield page
+        if page.complete or not page.next_link:
+            return
+        if max_pages is not None and page_count >= max_pages:
+            return
+        request = build_delta_request(page.next_link, access_token, delta_link=page.next_link)
 
 
 def paginate(

@@ -11,16 +11,20 @@ from graph_tool import (
     GraphAPIError,
     GraphError,
     BatchItem,
+    DeltaPage,
     GraphResponse,
     RequestSummary,
     build_batch_request,
+    build_delta_request,
     build_request,
     main,
     paginate,
     parse_response,
     parse_batch_response,
+    parse_delta_response,
     send,
     send_batch,
+    iter_delta,
 )
 
 
@@ -154,6 +158,87 @@ class GraphToolTests(unittest.TestCase):
         self.assertEqual(responses[0].body, {"id": "1"})
         request = send_mock.call_args.args[0]
         self.assertEqual(request.full_url, "https://graph.microsoft.com/v1.0/$batch")
+
+    def test_build_delta_request_supports_initial_token_and_opaque_link(self):
+        initial = build_delta_request(
+            "/users/delta",
+            "local-token",
+            delta_token="checkpoint-1",
+            query={"$select": "id,displayName"},
+        )
+        resumed = build_delta_request(
+            "/users/delta",
+            "local-token",
+            delta_link="https://graph.microsoft.com/v1.0/users/delta?$deltatoken=opaque",
+        )
+
+        self.assertIn("%24deltatoken=checkpoint-1", initial.full_url)
+        self.assertIn("%24select=id%2CdisplayName", initial.full_url)
+        self.assertEqual(resumed.full_url, "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=opaque")
+
+    def test_build_delta_request_rejects_conflicting_resume_options(self):
+        with self.assertRaises(ValueError):
+            build_delta_request("/users/delta", "local-token", delta_token="", query={})
+        with self.assertRaises(ValueError):
+            build_delta_request(
+                "/users/delta",
+                "local-token",
+                delta_link="https://graph.microsoft.com/v1.0/users/delta?token=x",
+                query={"$select": "id"},
+            )
+        with self.assertRaises(ValueError):
+            build_delta_request(
+                "/users/delta",
+                "local-token",
+                delta_token="one",
+                query={"$deltatoken": "two"},
+            )
+
+    def test_parse_delta_response_distinguishes_next_and_delta_links(self):
+        page = parse_delta_response(
+            200,
+            json.dumps(
+                {
+                    "value": [{"id": "1"}],
+                    "@odata.nextLink": "https://graph.microsoft.com/v1.0/users/delta?$skiptoken=x",
+                }
+            ),
+        )
+        complete = parse_delta_response(
+            200,
+            '{"value":[{"id":"2"}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/users/delta?$deltatoken=final"}',
+        )
+
+        self.assertEqual(page.items, ({"id": "1"},))
+        self.assertFalse(page.complete)
+        self.assertTrue(complete.complete)
+        self.assertEqual(complete.delta_link, "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=final")
+
+    def test_parse_delta_response_rejects_invalid_link_shape(self):
+        with self.assertRaises(GraphError):
+            parse_delta_response(200, '{"value":{},"@odata.deltaLink":"x"}')
+        with self.assertRaises(GraphError):
+            parse_delta_response(200, '{"value":[],"@odata.nextLink":1}')
+        with self.assertRaises(GraphError):
+            parse_delta_response(200, '{"value":[],"@odata.nextLink":"x","@odata.deltaLink":"y"}')
+
+    @patch("graph_tool.send")
+    def test_iter_delta_follows_next_link_to_final_checkpoint(self, send_mock):
+        send_mock.side_effect = [
+            GraphResponse(200, {"value": [{"id": "1"}], "@odata.nextLink": "https://graph.microsoft.com/v1.0/users/delta?$skiptoken=x"}),
+            GraphResponse(200, {"value": [{"id": "2"}], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/users/delta?$deltatoken=final"}),
+        ]
+
+        pages = list(iter_delta("/users/delta", "local-token", delta_token="initial"))
+
+        self.assertEqual([page.items for page in pages], [({"id": "1"},), ({"id": "2"},)])
+        self.assertTrue(pages[-1].complete)
+        self.assertEqual(send_mock.call_count, 2)
+        self.assertIn("%24deltatoken=initial", send_mock.call_args_list[0].args[0].full_url)
+        self.assertEqual(
+            send_mock.call_args_list[1].args[0].full_url,
+            "https://graph.microsoft.com/v1.0/users/delta?$skiptoken=x",
+        )
 
     def test_parse_response_extracts_odata_next_link(self):
         response = parse_response(

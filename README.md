@@ -123,6 +123,28 @@ be relative Graph paths such as `/me`. The helper enforces Graph's 20-request
 limit. `parse_batch_response` is available for local fixtures or custom
 transports and preserves per-item failures for the caller to handle.
 
+## Delta synchronization
+
+Delta queries return changes and an opaque checkpoint. Intermediate pages use
+`@odata.nextLink`; the final page supplies `@odata.deltaLink`, which should be
+stored for the next synchronization cycle:
+
+```python
+from graph_tool import iter_delta
+
+pages = iter_delta("/users/delta", token, query={"$select": "id,displayName"})
+for page in pages:
+    for user in page.items:
+        print(user)
+    if page.complete:
+        save_checkpoint(page.delta_link)
+```
+
+To resume from a saved token, pass `delta_token`. To resume from a complete
+opaque URL, use `build_delta_request(..., delta_link=stored_link)`. The
+iterator follows next links, stops at the final delta link, detects repeated
+links, and retains the existing timeout/retry options.
+
 `GraphResponse.headers` retains the response headers, and `request_id` and
 `client_request_id` provide case-insensitive access to Graph's diagnostic
 identifiers. `GraphAPIError` also retains headers and exposes `request_id`, so
