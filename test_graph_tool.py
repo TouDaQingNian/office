@@ -10,13 +10,17 @@ from unittest.mock import patch
 from graph_tool import (
     GraphAPIError,
     GraphError,
+    BatchItem,
     GraphResponse,
     RequestSummary,
+    build_batch_request,
     build_request,
     main,
     paginate,
     parse_response,
+    parse_batch_response,
     send,
+    send_batch,
 )
 
 
@@ -82,6 +86,74 @@ class GraphToolTests(unittest.TestCase):
             build_request("/me", "local-token", content_type="application/json\nX-Injected: yes")
         with self.assertRaises(ValueError):
             build_request("/me", "local-token", content_type="application/json")
+
+    def test_build_batch_request_serializes_json_batch_items(self):
+        request = build_batch_request(
+            "local-token",
+            [
+                BatchItem("one", "get", "/me"),
+                BatchItem("two", "POST", "/users", {"Content-Type": "application/json"}, {"displayName": "Ada"}),
+            ],
+        )
+
+        payload = json.loads(request.data)
+        self.assertEqual(request.full_url, "https://graph.microsoft.com/v1.0/$batch")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.headers.get("Content-type"), "application/json")
+        self.assertEqual(payload["requests"][0], {"id": "one", "method": "GET", "url": "/me"})
+        self.assertEqual(payload["requests"][1]["body"], {"displayName": "Ada"})
+
+    def test_build_batch_request_validates_size_ids_urls_and_methods(self):
+        with self.assertRaises(ValueError):
+            build_batch_request("local-token", [])
+        with self.assertRaises(ValueError):
+            build_batch_request("local-token", [BatchItem("same", "GET", "/me"), BatchItem("same", "GET", "/me")])
+        with self.assertRaises(ValueError):
+            build_batch_request("local-token", [BatchItem("one", "OPTIONS", "/me")])
+        with self.assertRaises(ValueError):
+            build_batch_request("local-token", [BatchItem("one", "GET", "https://graph.microsoft.com/v1.0/me")])
+        with self.assertRaises(ValueError):
+            build_batch_request(
+                "local-token",
+                [BatchItem(str(index), "GET", "/me") for index in range(21)],
+            )
+
+    def test_parse_batch_response_preserves_partial_failures(self):
+        raw = json.dumps(
+            {
+                "responses": [
+                    {"id": "one", "status": 200, "headers": {"Content-Type": "application/json"}, "body": {"id": "1"}},
+                    {"id": "two", "status": 404, "body": {"error": {"code": "NotFound"}}},
+                ]
+            }
+        )
+
+        responses = parse_batch_response(200, raw)
+
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(responses[0].body, {"id": "1"})
+        self.assertEqual(responses[0].headers["Content-Type"], "application/json")
+        self.assertEqual(responses[1].status, 404)
+        self.assertEqual(responses[1].body["error"]["code"], "NotFound")
+
+    def test_parse_batch_response_rejects_malformed_items(self):
+        with self.assertRaises(GraphError):
+            parse_batch_response(200, '{"responses":[{"id":"one"}]}')
+        with self.assertRaises(GraphError):
+            parse_batch_response(200, '{"responses":[{"id":"one","status":200},{"id":"one","status":200}]}')
+
+    @patch("graph_tool.send")
+    def test_send_batch_returns_each_subrequest_response(self, send_mock):
+        send_mock.return_value = GraphResponse(
+            200,
+            {"responses": [{"id": "one", "status": 200, "body": {"id": "1"}}]},
+        )
+
+        responses = send_batch("local-token", [BatchItem("one", "GET", "/me")])
+
+        self.assertEqual(responses[0].body, {"id": "1"})
+        request = send_mock.call_args.args[0]
+        self.assertEqual(request.full_url, "https://graph.microsoft.com/v1.0/$batch")
 
     def test_parse_response_extracts_odata_next_link(self):
         response = parse_response(

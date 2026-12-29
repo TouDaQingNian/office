@@ -21,6 +21,8 @@ from urllib.request import Request, urlopen
 
 GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+MAX_BATCH_REQUESTS = 20
+_BATCH_METHODS = frozenset({"DELETE", "GET", "HEAD", "PATCH", "POST", "PUT"})
 
 
 class GraphError(RuntimeError):
@@ -98,6 +100,98 @@ class RequestSummary:
             "error": self.error,
             "request_id": self.request_id,
         }
+
+
+@dataclass(frozen=True)
+class BatchItem:
+    """One relative request inside a Microsoft Graph JSON batch."""
+
+    id: str
+    method: str
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict)
+    body: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the Graph `$batch` wire representation."""
+
+        if not self.id.strip():
+            raise ValueError("batch request id must not be empty")
+        method = self.method.upper()
+        if method not in _BATCH_METHODS:
+            raise ValueError(f"unsupported batch method: {self.method}")
+        if not self.url.startswith("/") or self.url.startswith("//"):
+            raise ValueError("batch request url must be a relative Graph path")
+        if any("\r" in value or "\n" in value for value in self.headers.values()):
+            raise ValueError("batch request headers must not contain newlines")
+
+        item: dict[str, Any] = {"id": self.id, "method": method, "url": self.url}
+        if self.headers:
+            item["headers"] = dict(self.headers)
+        if self.body is not None:
+            item["body"] = self.body
+        return item
+
+
+@dataclass(frozen=True)
+class BatchResponse:
+    """One response returned inside a Microsoft Graph batch response."""
+
+    id: str
+    status: int
+    headers: Mapping[str, str]
+    body: Any = None
+
+
+def _batch_payload(items: Sequence[BatchItem]) -> dict[str, list[dict[str, Any]]]:
+    if not items:
+        raise ValueError("a Graph batch must contain at least one request")
+    if len(items) > MAX_BATCH_REQUESTS:
+        raise ValueError(f"a Graph batch cannot contain more than {MAX_BATCH_REQUESTS} requests")
+    ids = [item.id for item in items]
+    if len(set(ids)) != len(ids):
+        raise ValueError("batch request ids must be unique")
+    return {"requests": [item.to_dict() for item in items]}
+
+
+def build_batch_request(access_token: str, items: Sequence[BatchItem]) -> Request:
+    """Build a POST request for Microsoft Graph's ``/$batch`` endpoint."""
+
+    return build_request("/$batch", access_token, method="POST", body=_batch_payload(items))
+
+
+def _parse_batch_data(data: Any) -> tuple[BatchResponse, ...]:
+    if not isinstance(data, dict) or not isinstance(data.get("responses"), list):
+        raise GraphError("Microsoft Graph batch response must contain a responses array")
+
+    parsed: list[BatchResponse] = []
+    ids: set[str] = set()
+    for item in data["responses"]:
+        if not isinstance(item, dict):
+            raise GraphError("Microsoft Graph batch response item must be an object")
+        item_id = item.get("id")
+        status = item.get("status")
+        if not isinstance(item_id, str) or not item_id or item_id in ids:
+            raise GraphError("Microsoft Graph batch response ids must be unique and non-empty")
+        if not isinstance(status, int):
+            raise GraphError("Microsoft Graph batch response status must be an integer")
+        headers = item.get("headers", {})
+        if not isinstance(headers, dict):
+            raise GraphError("Microsoft Graph batch response headers must be an object")
+        ids.add(item_id)
+        parsed.append(BatchResponse(item_id, status, dict(headers), item.get("body")))
+    return tuple(parsed)
+
+
+def parse_batch_response(
+    status: int,
+    raw_body: bytes | str,
+    headers: Mapping[str, str] | None = None,
+) -> tuple[BatchResponse, ...]:
+    """Parse a Graph batch response while preserving per-request statuses."""
+
+    response = parse_response(status, raw_body, headers)
+    return _parse_batch_data(response.data)
 
 
 def _header_value(headers: Mapping[str, str], name: str) -> str | None:
@@ -316,6 +410,29 @@ def send(
             sleep_fn(backoff_factor * (2**attempt))
 
     raise AssertionError("retry loop completed without returning or raising")
+
+
+def send_batch(
+    access_token: str,
+    items: Sequence[BatchItem],
+    *,
+    timeout: float = 30.0,
+    max_retries: int = 0,
+    backoff_factor: float = 0.5,
+    sleep: Callable[[float], None] | None = None,
+    on_summary: Callable[[RequestSummary], None] | None = None,
+) -> tuple[BatchResponse, ...]:
+    """Send one Graph batch and return each sub-request response."""
+
+    response = send(
+        build_batch_request(access_token, items),
+        timeout=timeout,
+        max_retries=max_retries,
+        backoff_factor=backoff_factor,
+        sleep=sleep,
+        on_summary=on_summary,
+    )
+    return _parse_batch_data(response.data)
 
 
 def paginate(

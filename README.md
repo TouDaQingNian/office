@@ -98,6 +98,31 @@ JSON and binary bodies, and header values containing newlines. Absolute URLs
 must remain on `https://graph.microsoft.com`; relative paths are resolved
 against the v1.0 endpoint.
 
+## Graph JSON batches
+
+Use `BatchItem` and `send_batch` when up to 20 independent Graph operations
+should share one HTTP request. Each item keeps its own status and body, so a
+404 for one item does not hide a successful response for another item:
+
+```python
+from graph_tool import BatchItem, send_batch
+
+responses = send_batch(
+    token,
+    [
+        BatchItem("profile", "GET", "/me"),
+        BatchItem("manager", "GET", "/me/manager"),
+    ],
+)
+for response in responses:
+    print(response.id, response.status, response.body)
+```
+
+Batch IDs must be unique, methods must be supported HTTP verbs, and URLs must
+be relative Graph paths such as `/me`. The helper enforces Graph's 20-request
+limit. `parse_batch_response` is available for local fixtures or custom
+transports and preserves per-item failures for the caller to handle.
+
 `GraphResponse.headers` retains the response headers, and `request_id` and
 `client_request_id` provide case-insensitive access to Graph's diagnostic
 identifiers. `GraphAPIError` also retains headers and exposes `request_id`, so
