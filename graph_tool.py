@@ -8,6 +8,7 @@ applications can test their Graph integration without making network calls.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import sys
@@ -23,6 +24,7 @@ GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 MAX_BATCH_REQUESTS = 20
 _BATCH_METHODS = frozenset({"DELETE", "GET", "HEAD", "PATCH", "POST", "PUT"})
+_SUBSCRIPTION_CHANGE_TYPES = frozenset({"created", "updated", "deleted"})
 
 
 class GraphError(RuntimeError):
@@ -156,6 +158,164 @@ class DeltaPage:
         """Whether this page contains the checkpoint for the next sync."""
 
         return self.delta_link is not None
+
+
+@dataclass(frozen=True)
+class SubscriptionSpec:
+    """Validated inputs for creating a Microsoft Graph subscription."""
+
+    resource: str
+    change_type: str | Sequence[str]
+    notification_url: str
+    expiration_date_time: dt.datetime | str
+    client_state: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        if not self.resource.startswith("/") or self.resource.startswith("//"):
+            raise ValueError("subscription resource must be a relative Graph path")
+        change_types = _normalize_change_types(self.change_type)
+        notification = urlsplit(self.notification_url)
+        if notification.scheme != "https" or not notification.netloc:
+            raise ValueError("notification_url must be an HTTPS URL")
+        expiration = _format_expiration(self.expiration_date_time)
+        if self.client_state is not None and not self.client_state:
+            raise ValueError("client_state must not be empty")
+        payload: dict[str, Any] = {
+            "changeType": ",".join(change_types),
+            "notificationUrl": self.notification_url,
+            "resource": self.resource,
+            "expirationDateTime": expiration,
+        }
+        if self.client_state is not None:
+            payload["clientState"] = self.client_state
+        return payload
+
+
+@dataclass(frozen=True)
+class Subscription:
+    """A subscription returned by Microsoft Graph."""
+
+    id: str
+    resource: str
+    change_type: tuple[str, ...]
+    notification_url: str
+    expiration_date_time: str
+    client_state: str | None = None
+
+
+@dataclass(frozen=True)
+class ChangeNotification:
+    """One resource or lifecycle notification delivered by Graph."""
+
+    subscription_id: str
+    change_type: str | None
+    resource: str | None
+    client_state: str | None
+    resource_data: Mapping[str, Any] | None = None
+    lifecycle_event: str | None = None
+
+
+def _normalize_change_types(change_type: str | Sequence[str]) -> tuple[str, ...]:
+    values = change_type.split(",") if isinstance(change_type, str) else change_type
+    normalized = tuple(value.strip().lower() for value in values if value.strip())
+    if not normalized or any(value not in _SUBSCRIPTION_CHANGE_TYPES for value in normalized):
+        allowed = ", ".join(sorted(_SUBSCRIPTION_CHANGE_TYPES))
+        raise ValueError(f"change_type must contain only: {allowed}")
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("change_type values must be unique")
+    return normalized
+
+
+def _format_expiration(value: dt.datetime | str) -> str:
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("expiration_date_time must include a timezone")
+        return value.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("expiration_date_time must be a non-empty ISO 8601 string")
+    return value
+
+
+def build_subscription_request(access_token: str, subscription: SubscriptionSpec) -> Request:
+    """Build a POST request for ``/subscriptions``."""
+
+    return build_request(
+        "/subscriptions",
+        access_token,
+        method="POST",
+        body=subscription.to_dict(),
+    )
+
+
+def _parse_subscription_data(data: Any) -> Subscription:
+    required = ("id", "resource", "changeType", "notificationUrl", "expirationDateTime")
+    if not isinstance(data, dict) or any(not isinstance(data.get(key), str) or not data[key] for key in required):
+        raise GraphError("Microsoft Graph subscription response is missing required fields")
+    return Subscription(
+        id=data["id"],
+        resource=data["resource"],
+        change_type=_normalize_change_types(data["changeType"]),
+        notification_url=data["notificationUrl"],
+        expiration_date_time=data["expirationDateTime"],
+        client_state=data.get("clientState"),
+    )
+
+
+def parse_subscription_response(
+    status: int,
+    raw_body: bytes | str,
+    headers: Mapping[str, str] | None = None,
+) -> Subscription:
+    """Parse a subscription creation/read response."""
+
+    response = parse_response(status, raw_body, headers)
+    return _parse_subscription_data(response.data)
+
+
+def build_validation_response(validation_token: str) -> tuple[int, dict[str, str], str]:
+    """Return the plain-text HTTP response required for Graph validation."""
+
+    if not validation_token:
+        raise ValueError("validation_token must not be empty")
+    return 200, {"Content-Type": "text/plain"}, validation_token
+
+
+def parse_change_notifications(
+    raw_body: bytes | str,
+    *,
+    expected_client_state: str | None = None,
+) -> tuple[ChangeNotification, ...]:
+    """Parse Graph webhook notifications and optionally verify clientState."""
+
+    text = raw_body.decode("utf-8") if isinstance(raw_body, bytes) else raw_body
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise GraphError("Microsoft Graph notification body is invalid JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("value"), list):
+        raise GraphError("Microsoft Graph notification body must contain a value array")
+
+    notifications: list[ChangeNotification] = []
+    for item in data["value"]:
+        if not isinstance(item, dict) or not isinstance(item.get("subscriptionId"), str):
+            raise GraphError("Graph notification is missing subscriptionId")
+        client_state = item.get("clientState")
+        if expected_client_state is not None and client_state != expected_client_state:
+            raise GraphError("Graph notification clientState does not match")
+        resource_data = item.get("resourceData")
+        if resource_data is not None and not isinstance(resource_data, dict):
+            raise GraphError("Graph notification resourceData must be an object")
+        notifications.append(
+            ChangeNotification(
+                subscription_id=item["subscriptionId"],
+                change_type=item.get("changeType"),
+                resource=item.get("resource"),
+                client_state=client_state,
+                resource_data=resource_data,
+                lifecycle_event=item.get("lifecycleEvent"),
+            )
+        )
+    return tuple(notifications)
 
 
 def build_delta_request(

@@ -145,6 +145,34 @@ opaque URL, use `build_delta_request(..., delta_link=stored_link)`. The
 iterator follows next links, stops at the final delta link, detects repeated
 links, and retains the existing timeout/retry options.
 
+## Webhook subscriptions
+
+Create a Graph subscription with `SubscriptionSpec`. The notification URL must
+be HTTPS, and the expiration is normalized to UTC when a timezone-aware
+`datetime` is supplied:
+
+```python
+import datetime as dt
+from graph_tool import SubscriptionSpec, build_subscription_request
+
+spec = SubscriptionSpec(
+    resource="/users",
+    change_type=("created", "updated"),
+    notification_url="https://hooks.example.test/graph",
+    expiration_date_time=dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1),
+    client_state="secret-state",
+)
+request = build_subscription_request(token, spec)
+```
+
+When Graph calls the notification endpoint with a `validationToken` query
+parameter, return the token as plain text with HTTP 200 and
+`Content-Type: text/plain`; `build_validation_response` creates that response
+tuple. For change notifications, `parse_change_notifications` parses the
+`value` array and can reject notifications whose `clientState` does not match
+the expected value. Tests use local JSON fixtures and never create a real
+subscription.
+
 `GraphResponse.headers` retains the response headers, and `request_id` and
 `client_request_id` provide case-insensitive access to Graph's diagnostic
 identifiers. `GraphAPIError` also retains headers and exposes `request_id`, so

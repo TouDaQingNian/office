@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+import datetime as dt
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO
 from io import StringIO
@@ -11,17 +12,23 @@ from graph_tool import (
     GraphAPIError,
     GraphError,
     BatchItem,
+    ChangeNotification,
     DeltaPage,
     GraphResponse,
     RequestSummary,
+    SubscriptionSpec,
     build_batch_request,
     build_delta_request,
+    build_subscription_request,
+    build_validation_response,
     build_request,
     main,
     paginate,
     parse_response,
     parse_batch_response,
     parse_delta_response,
+    parse_change_notifications,
+    parse_subscription_response,
     send,
     send_batch,
     iter_delta,
@@ -221,6 +228,89 @@ class GraphToolTests(unittest.TestCase):
             parse_delta_response(200, '{"value":[],"@odata.nextLink":1}')
         with self.assertRaises(GraphError):
             parse_delta_response(200, '{"value":[],"@odata.nextLink":"x","@odata.deltaLink":"y"}')
+
+    def test_build_subscription_request_formats_and_validates_payload(self):
+        subscription = SubscriptionSpec(
+            resource="/users",
+            change_type=("created", "updated"),
+            notification_url="https://hooks.example.test/graph",
+            expiration_date_time=dt.datetime(2030, 1, 2, 3, 4, tzinfo=dt.timezone(dt.timedelta(hours=2))),
+            client_state="state-123",
+        )
+        request = build_subscription_request("local-token", subscription)
+
+        payload = json.loads(request.data)
+        self.assertEqual(request.full_url, "https://graph.microsoft.com/v1.0/subscriptions")
+        self.assertEqual(payload["changeType"], "created,updated")
+        self.assertEqual(payload["expirationDateTime"], "2030-01-02T01:04:00Z")
+        self.assertEqual(payload["clientState"], "state-123")
+
+    def test_subscription_spec_rejects_invalid_values(self):
+        base = {
+            "resource": "/users",
+            "change_type": "created",
+            "notification_url": "https://hooks.example.test/graph",
+            "expiration_date_time": "2030-01-02T00:00:00Z",
+        }
+        with self.assertRaises(ValueError):
+            build_subscription_request("local-token", SubscriptionSpec(**{**base, "resource": "users"}))
+        with self.assertRaises(ValueError):
+            build_subscription_request("local-token", SubscriptionSpec(**{**base, "change_type": "moved"}))
+        with self.assertRaises(ValueError):
+            build_subscription_request("local-token", SubscriptionSpec(**{**base, "notification_url": "http://hooks.test"}))
+        with self.assertRaises(ValueError):
+            build_subscription_request(
+                "local-token",
+                SubscriptionSpec(**{**base, "expiration_date_time": dt.datetime(2030, 1, 2)}),
+            )
+
+    def test_parse_subscription_response_returns_typed_subscription(self):
+        subscription = parse_subscription_response(
+            201,
+            json.dumps(
+                {
+                    "id": "sub-1",
+                    "resource": "/users",
+                    "changeType": "created,updated",
+                    "notificationUrl": "https://hooks.example.test/graph",
+                    "expirationDateTime": "2030-01-02T00:00:00Z",
+                    "clientState": "state-123",
+                }
+            ),
+        )
+
+        self.assertEqual(subscription.id, "sub-1")
+        self.assertEqual(subscription.change_type, ("created", "updated"))
+        self.assertEqual(subscription.client_state, "state-123")
+
+    def test_validation_response_is_plain_text(self):
+        status, headers, body = build_validation_response("validation-token")
+        self.assertEqual((status, headers, body), (200, {"Content-Type": "text/plain"}, "validation-token"))
+        with self.assertRaises(ValueError):
+            build_validation_response("")
+
+    def test_parse_change_notifications_validates_client_state(self):
+        notifications = parse_change_notifications(
+            json.dumps(
+                {
+                    "value": [
+                        {
+                            "subscriptionId": "sub-1",
+                            "clientState": "state-123",
+                            "changeType": "updated",
+                            "resource": "users/user-1",
+                            "resourceData": {"id": "user-1"},
+                        }
+                    ]
+                }
+            ),
+            expected_client_state="state-123",
+        )
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(notifications[0].subscription_id, "sub-1")
+        self.assertEqual(notifications[0].resource_data["id"], "user-1")
+        with self.assertRaises(GraphError):
+            parse_change_notifications('{"value":[{"subscriptionId":"sub-1","clientState":"wrong"}]}', expected_client_state="state-123")
 
     @patch("graph_tool.send")
     def test_iter_delta_follows_next_link_to_final_checkpoint(self, send_mock):
