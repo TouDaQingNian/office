@@ -118,6 +118,29 @@ except GraphAPIError as error:
 Batch subresponses expose the same `category` and `retryable` properties, so a
 single failed item can be handled without retrying unrelated successful items.
 
+## Microsoft Entra token requests
+
+`OAuthConfig` and the token request builders create form-encoded requests for
+the Microsoft identity platform without making a network call. Keep the
+client secret and refresh token in a secret store or environment variable:
+
+```python
+from graph_tool import OAuthConfig, build_client_credentials_request
+
+config = OAuthConfig(
+    tenant="contoso.onmicrosoft.com",
+    client_id=client_id,
+    client_secret=client_secret,
+)
+request = build_client_credentials_request(config)
+```
+
+Use `build_refresh_token_request(config, refresh_token)` for a refresh flow.
+`parse_token_response` validates the access token, token type, and positive
+expiry; token endpoint errors become `OAuthTokenError` without embedding
+secret values. These helpers only construct and parse requests—the tests use
+local fixtures and do not contact the Microsoft identity platform.
+
 ## Graph JSON batches
 
 Use `BatchItem` and `send_batch` when up to 20 independent Graph operations

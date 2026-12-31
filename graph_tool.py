@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -40,6 +40,110 @@ class ErrorCategory(str, Enum):
     SERVER = "server"
     TRANSIENT = "transient"
     UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class OAuthConfig:
+    """Non-secret Microsoft Entra settings used to construct token requests."""
+
+    tenant: str
+    client_id: str
+    scopes: tuple[str, ...] = ("https://graph.microsoft.com/.default",)
+    authority_host: str = "https://login.microsoftonline.com"
+    client_secret: str | None = None
+
+    def token_url(self) -> str:
+        if not self.tenant.strip() or any(char in self.tenant for char in "/\\?#\r\n"):
+            raise ValueError("tenant must be a non-empty tenant name without URL separators")
+        if not self.client_id.strip():
+            raise ValueError("client_id must not be empty")
+        authority = urlsplit(self.authority_host)
+        if authority.scheme != "https" or not authority.netloc or authority.path not in ("", "/"):
+            raise ValueError("authority_host must be an HTTPS origin")
+        if not self.scopes or any(not scope.strip() for scope in self.scopes):
+            raise ValueError("scopes must contain at least one non-empty value")
+        return f"{self.authority_host.rstrip('/')}/{self.tenant}/oauth2/v2.0/token"
+
+
+@dataclass(frozen=True)
+class TokenResponse:
+    """Validated fields from an Entra OAuth token response."""
+
+    access_token: str
+    token_type: str
+    expires_in: int
+    refresh_token: str | None = None
+    scope: str | None = None
+
+
+def _token_form(config: OAuthConfig, grant_type: str, **extra: str) -> bytes:
+    fields = {
+        "client_id": config.client_id,
+        "grant_type": grant_type,
+        "scope": " ".join(config.scopes),
+        **extra,
+    }
+    if config.client_secret is not None:
+        fields["client_secret"] = config.client_secret
+    return urlencode(fields).encode("utf-8")
+
+
+def build_client_credentials_request(config: OAuthConfig) -> Request:
+    """Build a form-encoded client credentials request for Entra ID."""
+
+    if not config.client_secret:
+        raise ValueError("client_secret is required for client credentials")
+    return Request(
+        config.token_url(),
+        data=_token_form(config, "client_credentials"),
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+
+
+def build_refresh_token_request(config: OAuthConfig, refresh_token: str) -> Request:
+    """Build a form-encoded refresh token request for Entra ID."""
+
+    if not refresh_token.strip():
+        raise ValueError("refresh_token must not be empty")
+    return Request(
+        config.token_url(),
+        data=_token_form(config, "refresh_token", refresh_token=refresh_token),
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+
+
+def parse_token_response(status: int, raw_body: bytes | str) -> TokenResponse:
+    """Parse a successful Entra token response or raise a safe OAuth error."""
+
+    text = raw_body.decode("utf-8") if isinstance(raw_body, bytes) else raw_body
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise GraphError("Microsoft Entra token response is invalid JSON") from exc
+    if status >= 400:
+        if isinstance(data, dict) and isinstance(data.get("error"), str):
+            raise OAuthTokenError(data["error"], data.get("error_description"))
+        raise OAuthTokenError("http_error")
+    if not isinstance(data, dict):
+        raise GraphError("Microsoft Entra token response must be an object")
+    access_token = data.get("access_token")
+    token_type = data.get("token_type")
+    expires_in = data.get("expires_in")
+    if not isinstance(access_token, str) or not access_token:
+        raise GraphError("Microsoft Entra token response is missing access_token")
+    if not isinstance(token_type, str) or not token_type:
+        raise GraphError("Microsoft Entra token response is missing token_type")
+    if isinstance(expires_in, bool) or not isinstance(expires_in, int) or expires_in <= 0:
+        raise GraphError("Microsoft Entra token response has invalid expires_in")
+    return TokenResponse(
+        access_token=access_token,
+        token_type=token_type,
+        expires_in=expires_in,
+        refresh_token=data.get("refresh_token"),
+        scope=data.get("scope"),
+    )
 
 
 def classify_graph_error(status: int, code: str | None = None) -> ErrorCategory:
@@ -67,6 +171,18 @@ def classify_graph_error(status: int, code: str | None = None) -> ErrorCategory:
 
 class GraphError(RuntimeError):
     """Base class for Graph client errors."""
+
+
+class OAuthTokenError(GraphError):
+    """An error returned by the Entra token endpoint."""
+
+    def __init__(self, error: str, description: str | None = None):
+        self.error = error
+        self.description = description
+        message = f"Microsoft Entra token request failed: {error}"
+        if description:
+            message += f" ({description})"
+        super().__init__(message)
 
 
 class GraphAPIError(GraphError):

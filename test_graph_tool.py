@@ -6,6 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO
 from io import StringIO
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs
 from unittest.mock import patch
 
 from graph_tool import (
@@ -17,12 +18,16 @@ from graph_tool import (
     DeltaPage,
     ErrorCategory,
     GraphResponse,
+    OAuthConfig,
+    OAuthTokenError,
     RequestSummary,
     SubscriptionSpec,
     build_batch_request,
     build_delta_request,
     build_subscription_request,
     build_validation_response,
+    build_client_credentials_request,
+    build_refresh_token_request,
     classify_graph_error,
     build_request,
     main,
@@ -32,6 +37,7 @@ from graph_tool import (
     parse_delta_response,
     parse_change_notifications,
     parse_subscription_response,
+    parse_token_response,
     send,
     send_batch,
     iter_delta,
@@ -374,6 +380,73 @@ class GraphToolTests(unittest.TestCase):
                 error = GraphAPIError(status, "message", code)
                 self.assertEqual(error.category, category)
                 self.assertEqual(error.retryable, retryable)
+
+    def test_client_credentials_request_is_form_encoded(self):
+        config = OAuthConfig(
+            tenant="contoso.onmicrosoft.com",
+            client_id="client-id",
+            client_secret="client-secret",
+            scopes=("https://graph.microsoft.com/.default",),
+        )
+        request = build_client_credentials_request(config)
+        fields = parse_qs(request.data.decode("utf-8"))
+
+        self.assertEqual(request.full_url, "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(fields["grant_type"], ["client_credentials"])
+        self.assertEqual(fields["client_id"], ["client-id"])
+        self.assertEqual(fields["client_secret"], ["client-secret"])
+        self.assertEqual(fields["scope"], ["https://graph.microsoft.com/.default"])
+
+    def test_refresh_token_request_includes_refresh_token(self):
+        config = OAuthConfig(tenant="common", client_id="client-id", client_secret="client-secret")
+        request = build_refresh_token_request(config, "refresh-secret")
+        fields = parse_qs(request.data.decode("utf-8"))
+
+        self.assertEqual(fields["grant_type"], ["refresh_token"])
+        self.assertEqual(fields["refresh_token"], ["refresh-secret"])
+        self.assertEqual(request.headers.get("Content-type"), "application/x-www-form-urlencoded")
+
+    def test_oauth_config_rejects_unsafe_authority_and_missing_secret(self):
+        with self.assertRaises(ValueError):
+            OAuthConfig(tenant="tenant/name", client_id="client-id").token_url()
+        with self.assertRaises(ValueError):
+            OAuthConfig(
+                tenant="tenant",
+                client_id="client-id",
+                authority_host="http://login.microsoftonline.com",
+            ).token_url()
+        with self.assertRaises(ValueError):
+            build_client_credentials_request(OAuthConfig(tenant="tenant", client_id="client-id"))
+        with self.assertRaises(ValueError):
+            build_refresh_token_request(OAuthConfig(tenant="tenant", client_id="client-id"), " ")
+
+    def test_parse_token_response_returns_typed_tokens(self):
+        response = parse_token_response(
+            200,
+            json.dumps(
+                {
+                    "access_token": "access-secret",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh-secret",
+                    "scope": "User.Read",
+                }
+            ),
+        )
+        self.assertEqual(response.access_token, "access-secret")
+        self.assertEqual(response.expires_in, 3600)
+        self.assertEqual(response.refresh_token, "refresh-secret")
+
+    def test_parse_token_response_classifies_oauth_errors_safely(self):
+        with self.assertRaises(OAuthTokenError) as caught:
+            parse_token_response(
+                400,
+                '{"error":"invalid_client","error_description":"client authentication failed"}',
+            )
+        self.assertEqual(caught.exception.error, "invalid_client")
+        self.assertIn("client authentication failed", str(caught.exception))
+        self.assertNotIn("client-secret", str(caught.exception))
 
     def test_batch_response_classifies_subrequest_failure(self):
         response = BatchResponse("one", 403, {}, {"error": {"code": "AccessDenied"}})
