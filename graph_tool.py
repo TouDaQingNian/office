@@ -14,6 +14,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -21,10 +22,47 @@ from urllib.request import Request, urlopen
 
 
 GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
-RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_BATCH_REQUESTS = 20
 _BATCH_METHODS = frozenset({"DELETE", "GET", "HEAD", "PATCH", "POST", "PUT"})
 _SUBSCRIPTION_CHANGE_TYPES = frozenset({"created", "updated", "deleted"})
+
+
+class ErrorCategory(str, Enum):
+    """Action-oriented categories for Microsoft Graph failures."""
+
+    AUTHENTICATION = "authentication"
+    AUTHORIZATION = "authorization"
+    VALIDATION = "validation"
+    NOT_FOUND = "not_found"
+    CONFLICT = "conflict"
+    RATE_LIMITED = "rate_limited"
+    SERVER = "server"
+    TRANSIENT = "transient"
+    UNKNOWN = "unknown"
+
+
+def classify_graph_error(status: int, code: str | None = None) -> ErrorCategory:
+    """Classify an HTTP/Graph error without requiring a live Graph call."""
+
+    normalized_code = (code or "").lower()
+    if status == 401 or normalized_code in {"invalidauthenticationtoken", "authenticationerror"}:
+        return ErrorCategory.AUTHENTICATION
+    if status == 403 or normalized_code in {"accessdenied", "authorization_requestdenied", "insufficientprivileges"}:
+        return ErrorCategory.AUTHORIZATION
+    if status == 404:
+        return ErrorCategory.NOT_FOUND
+    if status in {409, 412}:
+        return ErrorCategory.CONFLICT
+    if status == 429:
+        return ErrorCategory.RATE_LIMITED
+    if status in {408, 502, 503, 504}:
+        return ErrorCategory.TRANSIENT
+    if 500 <= status <= 599:
+        return ErrorCategory.SERVER
+    if 400 <= status <= 499:
+        return ErrorCategory.VALIDATION
+    return ErrorCategory.UNKNOWN
 
 
 class GraphError(RuntimeError):
@@ -52,6 +90,14 @@ class GraphAPIError(GraphError):
         """Return Graph's request-id header, case-insensitively, when present."""
 
         return _header_value(self.headers, "request-id")
+
+    @property
+    def category(self) -> ErrorCategory:
+        return classify_graph_error(self.status, self.code)
+
+    @property
+    def retryable(self) -> bool:
+        return self.status in RETRYABLE_STATUS_CODES
 
 
 @dataclass(frozen=True)
@@ -143,6 +189,14 @@ class BatchResponse:
     status: int
     headers: Mapping[str, str]
     body: Any = None
+
+    @property
+    def category(self) -> ErrorCategory | None:
+        return None if 200 <= self.status < 400 else classify_graph_error(self.status)
+
+    @property
+    def retryable(self) -> bool:
+        return self.status in RETRYABLE_STATUS_CODES
 
 
 @dataclass(frozen=True)

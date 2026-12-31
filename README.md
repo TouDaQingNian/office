@@ -98,6 +98,26 @@ JSON and binary bodies, and header values containing newlines. Absolute URLs
 must remain on `https://graph.microsoft.com`; relative paths are resolved
 against the v1.0 endpoint.
 
+## Error classification
+
+`GraphAPIError.category` maps common failures to action-oriented categories:
+`authentication`, `authorization`, `validation`, `not_found`, `conflict`,
+`rate_limited`, `transient`, `server`, or `unknown`. Its `retryable` property
+is true only for transient HTTP statuses such as 408, 429, and 5xx responses:
+
+```python
+try:
+    send(build_request("/users", token))
+except GraphAPIError as error:
+    if error.category is ErrorCategory.AUTHORIZATION:
+        request_admin_consent()
+    elif error.retryable:
+        schedule_retry()
+```
+
+Batch subresponses expose the same `category` and `retryable` properties, so a
+single failed item can be handled without retrying unrelated successful items.
+
 ## Graph JSON batches
 
 Use `BatchItem` and `send_batch` when up to 20 independent Graph operations

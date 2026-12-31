@@ -12,8 +12,10 @@ from graph_tool import (
     GraphAPIError,
     GraphError,
     BatchItem,
+    BatchResponse,
     ChangeNotification,
     DeltaPage,
+    ErrorCategory,
     GraphResponse,
     RequestSummary,
     SubscriptionSpec,
@@ -21,6 +23,7 @@ from graph_tool import (
     build_delta_request,
     build_subscription_request,
     build_validation_response,
+    classify_graph_error,
     build_request,
     main,
     paginate,
@@ -353,6 +356,29 @@ class GraphToolTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "Forbidden")
         self.assertEqual(caught.exception.request_id, "req-denied")
         self.assertIn("No access", str(caught.exception))
+
+    def test_graph_errors_have_actionable_categories(self):
+        cases = [
+            (401, "InvalidAuthenticationToken", ErrorCategory.AUTHENTICATION, False),
+            (403, "AccessDenied", ErrorCategory.AUTHORIZATION, False),
+            (400, "InvalidRequest", ErrorCategory.VALIDATION, False),
+            (404, "Request_ResourceNotFound", ErrorCategory.NOT_FOUND, False),
+            (409, "Conflict", ErrorCategory.CONFLICT, False),
+            (429, "TooManyRequests", ErrorCategory.RATE_LIMITED, True),
+            (503, "ServiceUnavailable", ErrorCategory.TRANSIENT, True),
+            (500, "InternalServerError", ErrorCategory.SERVER, True),
+        ]
+        for status, code, category, retryable in cases:
+            with self.subTest(status=status):
+                self.assertEqual(classify_graph_error(status, code), category)
+                error = GraphAPIError(status, "message", code)
+                self.assertEqual(error.category, category)
+                self.assertEqual(error.retryable, retryable)
+
+    def test_batch_response_classifies_subrequest_failure(self):
+        response = BatchResponse("one", 403, {}, {"error": {"code": "AccessDenied"}})
+        self.assertEqual(response.category, ErrorCategory.AUTHORIZATION)
+        self.assertFalse(response.retryable)
 
     def test_send_uses_local_fake_transport(self):
         request = build_request("/me", "local-test-token")
