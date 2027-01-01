@@ -141,6 +141,39 @@ expiry; token endpoint errors become `OAuthTokenError` without embedding
 secret values. These helpers only construct and parse requests—the tests use
 local fixtures and do not contact the Microsoft identity platform.
 
+## OneDrive upload sessions
+
+For large files, create an upload session and send aligned fragments to the
+pre-authenticated `uploadUrl` returned by Graph:
+
+```python
+from graph_tool import (
+    UPLOAD_FRAGMENT_ALIGNMENT,
+    build_upload_chunk_request,
+    build_upload_session_request,
+    parse_upload_session_response,
+)
+
+session_request = build_upload_session_request(
+    token,
+    "/me/drive/root:/reports/annual.xlsx:",
+    conflict_behavior="rename",
+)
+# Send session_request with the normal transport, then parse its JSON body.
+session = parse_upload_session_response(status, body)
+offset = session.next_offset
+chunk = file_bytes[offset : offset + UPLOAD_FRAGMENT_ALIGNMENT]
+chunk_request = build_upload_chunk_request(
+    session.upload_url, chunk, offset, len(file_bytes)
+)
+```
+
+Non-final fragments must start on a 320 KiB boundary and have a size that is
+a multiple of 320 KiB; the final fragment may be smaller. Each chunk request
+uses `Content-Range` and the pre-authenticated upload URL without adding a
+Graph Bearer token. `parse_upload_progress_response` handles intermediate
+202 responses and completed 200/201 responses.
+
 ## Graph JSON batches
 
 Use `BatchItem` and `send_batch` when up to 20 independent Graph operations

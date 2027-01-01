@@ -22,12 +22,16 @@ from graph_tool import (
     OAuthTokenError,
     RequestSummary,
     SubscriptionSpec,
+    UPLOAD_FRAGMENT_ALIGNMENT,
+    UploadSession,
     build_batch_request,
     build_delta_request,
     build_subscription_request,
     build_validation_response,
     build_client_credentials_request,
     build_refresh_token_request,
+    build_upload_chunk_request,
+    build_upload_session_request,
     classify_graph_error,
     build_request,
     main,
@@ -38,6 +42,8 @@ from graph_tool import (
     parse_change_notifications,
     parse_subscription_response,
     parse_token_response,
+    parse_upload_progress_response,
+    parse_upload_session_response,
     send,
     send_batch,
     iter_delta,
@@ -447,6 +453,62 @@ class GraphToolTests(unittest.TestCase):
         self.assertEqual(caught.exception.error, "invalid_client")
         self.assertIn("client authentication failed", str(caught.exception))
         self.assertNotIn("client-secret", str(caught.exception))
+
+    def test_build_upload_session_request_serializes_conflict_policy(self):
+        request = build_upload_session_request(
+            "local-token",
+            "/me/drive/root:/reports/annual.xlsx:",
+            conflict_behavior="rename",
+            defer_commit=True,
+        )
+        payload = json.loads(request.data)
+        self.assertEqual(
+            request.full_url,
+            "https://graph.microsoft.com/v1.0/me/drive/root:/reports/annual.xlsx:/createUploadSession",
+        )
+        self.assertEqual(payload["item"]["@microsoft.graph.conflictBehavior"], "rename")
+        self.assertTrue(payload["deferCommit"])
+
+    def test_build_upload_chunk_request_sets_content_range_without_bearer_token(self):
+        chunk = b"x" * UPLOAD_FRAGMENT_ALIGNMENT
+        request = build_upload_chunk_request(
+            "https://upload.example.test/session-token",
+            chunk,
+            0,
+            UPLOAD_FRAGMENT_ALIGNMENT * 2,
+        )
+        self.assertEqual(request.get_method(), "PUT")
+        self.assertEqual(request.data, chunk)
+        self.assertEqual(request.headers["Content-range"], f"bytes 0-{UPLOAD_FRAGMENT_ALIGNMENT - 1}/{UPLOAD_FRAGMENT_ALIGNMENT * 2}")
+        self.assertNotIn("Authorization", request.headers)
+
+    def test_upload_chunk_validation_allows_final_partial_chunk(self):
+        request = build_upload_chunk_request(
+            "https://upload.example.test/session-token",
+            b"last-bytes",
+            UPLOAD_FRAGMENT_ALIGNMENT,
+            UPLOAD_FRAGMENT_ALIGNMENT + len(b"last-bytes"),
+        )
+        self.assertEqual(request.data, b"last-bytes")
+        with self.assertRaises(ValueError):
+            build_upload_chunk_request(
+                "https://upload.example.test/session-token",
+                b"not-aligned",
+                1,
+                100,
+            )
+
+    def test_parse_upload_session_and_progress_responses(self):
+        session = parse_upload_session_response(
+            200,
+            '{"uploadUrl":"https://upload.example.test/token","expirationDateTime":"2030-01-01T00:00:00Z","nextExpectedRanges":["0-327679"]}',
+        )
+        progress = parse_upload_progress_response(202, '{"nextExpectedRanges":["327680-"]}')
+        completed = parse_upload_progress_response(201, '{"id":"item-1","name":"annual.xlsx"}')
+        self.assertEqual(session.next_offset, 0)
+        self.assertEqual(session.next_expected_ranges, ((0, 327679),))
+        self.assertEqual(progress.next_expected_ranges, ((327680, None),))
+        self.assertEqual(completed.item["id"], "item-1")
 
     def test_batch_response_classifies_subrequest_failure(self):
         response = BatchResponse("one", 403, {}, {"error": {"code": "AccessDenied"}})

@@ -24,6 +24,8 @@ from urllib.request import Request, urlopen
 GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_BATCH_REQUESTS = 20
+UPLOAD_FRAGMENT_ALIGNMENT = 320 * 1024
+MAX_UPLOAD_FRAGMENT_SIZE = 60 * 1024 * 1024
 _BATCH_METHODS = frozenset({"DELETE", "GET", "HEAD", "PATCH", "POST", "PUT"})
 _SUBSCRIPTION_CHANGE_TYPES = frozenset({"created", "updated", "deleted"})
 
@@ -74,6 +76,28 @@ class TokenResponse:
     expires_in: int
     refresh_token: str | None = None
     scope: str | None = None
+
+
+@dataclass(frozen=True)
+class UploadSession:
+    """The upload URL and server progress returned by OneDrive."""
+
+    upload_url: str
+    expiration_date_time: str
+    next_expected_ranges: tuple[tuple[int, int | None], ...]
+
+    @property
+    def next_offset(self) -> int:
+        return self.next_expected_ranges[0][0] if self.next_expected_ranges else 0
+
+
+@dataclass(frozen=True)
+class UploadProgress:
+    """The result of uploading one fragment."""
+
+    status: int
+    next_expected_ranges: tuple[tuple[int, int | None], ...] = ()
+    item: Mapping[str, Any] | None = None
 
 
 def _token_form(config: OAuthConfig, grant_type: str, **extra: str) -> bytes:
@@ -144,6 +168,119 @@ def parse_token_response(status: int, raw_body: bytes | str) -> TokenResponse:
         refresh_token=data.get("refresh_token"),
         scope=data.get("scope"),
     )
+
+
+def build_upload_session_request(
+    access_token: str,
+    resource_path: str,
+    *,
+    conflict_behavior: str = "replace",
+    defer_commit: bool = False,
+) -> Request:
+    """Build a OneDrive ``createUploadSession`` request."""
+
+    if not resource_path.startswith("/") or resource_path.startswith("//"):
+        raise ValueError("resource_path must be a relative Graph path")
+    if conflict_behavior not in {"fail", "replace", "rename"}:
+        raise ValueError("conflict_behavior must be fail, replace, or rename")
+    body = {
+        "item": {"@microsoft.graph.conflictBehavior": conflict_behavior},
+        "deferCommit": defer_commit,
+    }
+    return build_request(
+        f"{resource_path.rstrip('/')}/createUploadSession",
+        access_token,
+        method="POST",
+        body=body,
+    )
+
+
+def _parse_upload_ranges(value: Any) -> tuple[tuple[int, int | None], ...]:
+    if not isinstance(value, list):
+        raise GraphError("upload response nextExpectedRanges must be an array")
+    ranges: list[tuple[int, int | None]] = []
+    for text in value:
+        if not isinstance(text, str) or "-" not in text:
+            raise GraphError("upload response contains an invalid byte range")
+        start_text, end_text = text.split("-", 1)
+        try:
+            start = int(start_text)
+            end = int(end_text) if end_text else None
+        except ValueError as exc:
+            raise GraphError("upload response contains an invalid byte range") from exc
+        if start < 0 or (end is not None and end < start):
+            raise GraphError("upload response contains an invalid byte range")
+        ranges.append((start, end))
+    return tuple(ranges)
+
+
+def parse_upload_session_response(status: int, raw_body: bytes | str) -> UploadSession:
+    """Parse the response returned by ``createUploadSession``."""
+
+    response = parse_response(status, raw_body)
+    data = response.data
+    if not isinstance(data, dict):
+        raise GraphError("upload session response must be an object")
+    upload_url = data.get("uploadUrl")
+    expiration = data.get("expirationDateTime")
+    if not isinstance(upload_url, str) or not upload_url.startswith("https://"):
+        raise GraphError("upload session response is missing an HTTPS uploadUrl")
+    if not isinstance(expiration, str) or not expiration:
+        raise GraphError("upload session response is missing expirationDateTime")
+    return UploadSession(upload_url, expiration, _parse_upload_ranges(data.get("nextExpectedRanges", [])))
+
+
+def build_upload_chunk_request(
+    upload_url: str,
+    chunk: bytes,
+    start: int,
+    total_size: int,
+    *,
+    content_type: str = "application/octet-stream",
+) -> Request:
+    """Build one aligned PUT fragment request for a pre-authenticated upload URL."""
+
+    if not upload_url.startswith("https://"):
+        raise ValueError("upload_url must be an HTTPS URL")
+    if not isinstance(chunk, bytes) or not chunk:
+        raise ValueError("chunk must be non-empty bytes")
+    if start < 0 or total_size <= 0 or start >= total_size:
+        raise ValueError("start and total_size must describe a non-empty file range")
+    end = start + len(chunk) - 1
+    if end >= total_size:
+        raise ValueError("chunk exceeds total_size")
+    if start % UPLOAD_FRAGMENT_ALIGNMENT != 0:
+        raise ValueError("chunk start must be aligned to 320 KiB")
+    if len(chunk) > MAX_UPLOAD_FRAGMENT_SIZE:
+        raise ValueError("chunk exceeds the 60 MiB maximum")
+    is_final = end == total_size - 1
+    if not is_final and len(chunk) % UPLOAD_FRAGMENT_ALIGNMENT != 0:
+        raise ValueError("non-final chunks must be multiples of 320 KiB")
+    return Request(
+        upload_url,
+        data=chunk,
+        headers={
+            "Content-Length": str(len(chunk)),
+            "Content-Range": f"bytes {start}-{end}/{total_size}",
+            "Content-Type": content_type,
+        },
+        method="PUT",
+    )
+
+
+def parse_upload_progress_response(status: int, raw_body: bytes | str) -> UploadProgress:
+    """Parse an intermediate 202 or final 200/201 upload response."""
+
+    response = parse_response(status, raw_body)
+    if status == 202:
+        if not isinstance(response.data, dict):
+            raise GraphError("intermediate upload response must be an object")
+        return UploadProgress(status, _parse_upload_ranges(response.data.get("nextExpectedRanges")))
+    if status in {200, 201}:
+        if not isinstance(response.data, dict):
+            raise GraphError("completed upload response must be an object")
+        return UploadProgress(status, item=response.data)
+    raise GraphError(f"unexpected upload response status: {status}")
 
 
 def classify_graph_error(status: int, code: str | None = None) -> ErrorCategory:
